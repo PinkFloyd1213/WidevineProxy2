@@ -38,7 +38,46 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
     ['requestHeaders', chrome.webRequest.OnSendHeadersOptions.EXTRA_HEADERS].filter(Boolean)
 );
 
-async function parseClearKey(body, sendResponse, tab_url) {
+async function buildCommand(manifest, key_string) {
+    const useSingleQuotes = await SettingsManager.getUseSingleQuotes();
+    const quoteChar = useSingleQuotes ? "'" : '"';
+    const safeQuoteChar = useSingleQuotes ? '"' : "'";
+    const headerString = Object.entries(manifest.headers || {}).map(
+        ([key, value]) => `-H ${quoteChar}${key}: ${value.replaceAll(quoteChar, safeQuoteChar)}${quoteChar}`
+    ).join(' ');
+    const executableName = await SettingsManager.getExecutableName();
+    const useShaka = await SettingsManager.getUseShakaPackager();
+    const additionalArgs = await SettingsManager.getAdditionalArguments();
+    return `${executableName} ${quoteChar}${manifest.url}${quoteChar} ${headerString} ${key_string} ${useShaka ? "--use-shaka-packager " : ""}${additionalArgs}`;
+}
+
+async function buildAndSendConsoleLog(log, tabId) {
+    const key_string = log.keys.map(key => `--key ${key.kid}:${key.k}`).join(' ');
+    const date_string = new Date(log.timestamp * 1000).toLocaleString();
+
+    const logData = {
+        url: log.url,
+        pssh: log.pssh_data,
+        keys: key_string,
+        date: date_string,
+        manifests: []
+    };
+
+    for (const manifest of log.manifests) {
+        logData.manifests.push({
+            manifest: `[${manifest.type}] ${manifest.url}`,
+            cmd: await buildCommand(manifest, key_string)
+        });
+    }
+
+    try {
+        await chrome.tabs.sendMessage(tabId, { type: "CONSOLE_LOG", data: logData });
+    } catch (e) {
+        // Tab may have been closed
+    }
+}
+
+async function parseClearKey(body, sendResponse, tab_url, tabId) {
     const clearkey = JSON.parse(atob(body));
 
     const formatted_keys = clearkey["keys"].map(key => ({
@@ -66,6 +105,7 @@ async function parseClearKey(body, sendResponse, tab_url) {
     logs.push(log);
 
     await AsyncLocalStorage.setStorage({[pssh_data]: log});
+    if (tabId) await buildAndSendConsoleLog(log, tabId);
     sendResponse();
 }
 
@@ -110,7 +150,7 @@ async function generateChallenge(body, sendResponse) {
     sendResponse(Util.b64.encode(challenge));
 }
 
-async function parseLicense(body, sendResponse, tab_url) {
+async function parseLicense(body, sendResponse, tab_url, tabId) {
     const license = Util.b64.decode(body);
     const signed_license_message = SignedMessage.decode(license);
 
@@ -143,6 +183,7 @@ async function parseLicense(body, sendResponse, tab_url) {
     logs.push(log);
     await AsyncLocalStorage.setStorage({[pssh]: log});
     IconManager.setNotificationIcon();
+    if (tabId) await buildAndSendConsoleLog(log, tabId);
 
     sessions.delete(loaded_request_id);
     sendResponse();
@@ -189,7 +230,7 @@ async function generateChallengeRemote(body, sendResponse) {
     sendResponse(challenge_b64);
 }
 
-async function parseLicenseRemote(body, sendResponse, tab_url) {
+async function parseLicenseRemote(body, sendResponse, tab_url, tabId) {
     const license = Util.b64.decode(body);
     const signed_license_message = SignedMessage.decode(license);
 
@@ -239,6 +280,7 @@ async function parseLicenseRemote(body, sendResponse, tab_url) {
     }
     logs.push(log);
     await AsyncLocalStorage.setStorage({[session_id.pssh]: log});
+    if (tabId) await buildAndSendConsoleLog(log, tabId);
 
     sessions.delete(loaded_request_id);
     sendResponse();
@@ -247,6 +289,7 @@ async function parseLicenseRemote(body, sendResponse, tab_url) {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
         const tab_url = sender.tab ? sender.tab.url : null;
+        const tabId = sender.tab ? sender.tab.id : null;
 
         switch (message.type) {
             case "REQUEST":
@@ -283,16 +326,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 }
 
                 try {
-                    await parseClearKey(message.body, sendResponse, tab_url);
+                    await parseClearKey(message.body, sendResponse, tab_url, tabId);
                     return;
                 } catch (e) {
                     const device_type = await SettingsManager.getSelectedDeviceType();
                     switch (device_type) {
                         case "WVD":
-                            await parseLicense(message.body, sendResponse, tab_url);
+                            await parseLicense(message.body, sendResponse, tab_url, tabId);
                             break;
                         case "REMOTE":
-                            await parseLicenseRemote(message.body, sendResponse, tab_url);
+                            await parseLicenseRemote(message.body, sendResponse, tab_url, tabId);
                             break;
                     }
                     return;
